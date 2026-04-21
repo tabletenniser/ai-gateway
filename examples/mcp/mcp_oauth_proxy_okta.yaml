@@ -1,0 +1,106 @@
+# Copyright Envoy AI Gateway Authors
+# SPDX-License-Identifier: Apache-2.0
+# The full text of the Apache license is available in the LICENSE file at
+# the root of the repo.
+#
+# Example: MCP gateway fronting an Okta-protected backend MCP server, using the gateway's
+# OAuthProxy mode so MCP clients that mandate RFC 7591 Dynamic Client Registration (Cursor,
+# Claude Code, current Claude Desktop) can register against the gateway instead of hitting
+# Okta's admin-auth-gated /oauth2/v1/clients endpoint.
+#
+# Expected flow once this manifest is applied:
+#   1. Client POSTs to /mcp → 401 WWW-Authenticate pointing at /.well-known/oauth-protected-resource/mcp
+#   2. Client fetches protected-resource-metadata → authorization_servers = [https://mcp-gateway.example.com]
+#   3. Client fetches https://mcp-gateway.example.com/.well-known/oauth-authorization-server/mcp
+#      → issuer=okta, authorization_endpoint=okta, token_endpoint=okta, jwks_uri=okta,
+#        registration_endpoint=https://mcp-gateway.example.com/oauth/register/mcp   ← gateway, not Okta
+#   4. Client POSTs to /oauth/register/mcp → 201 with { client_id: <the static Okta client_id>, ... }
+#   5. Client does PKCE + token exchange directly against Okta using that client_id
+#   6. Okta issues a JWT with aud=<the Okta custom AS's configured audience>
+#   7. Client calls /mcp with Bearer token → gateway validates against Okta's JWKS + audience list
+#
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: mcp-gateway-oauth-proxy
+spec:
+  controllerName: gateway.envoyproxy.io/gatewayclass-controller
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: mcp-gateway-oauth-proxy
+  namespace: default
+spec:
+  gatewayClassName: mcp-gateway-oauth-proxy
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 1975
+---
+apiVersion: aigateway.envoyproxy.io/v1alpha1
+kind: MCPRoute
+metadata:
+  name: duolingo-mcp
+  namespace: default
+spec:
+  parentRefs:
+    - name: mcp-gateway-oauth-proxy
+      kind: Gateway
+      group: gateway.networking.k8s.io
+  securityPolicy:
+    oauth:
+      # Upstream AS issuer; token `iss` claim is validated against this.
+      issuer: "https://okta.example.com/oauth2/mcp-gateway-as"
+      jwks:
+        remoteJWKS:
+          uri: "https://okta.example.com/oauth2/mcp-gateway-as/v1/keys"
+      # Single audience matching the Okta custom AS's configured audience.
+      # Every token from this AS carries this aud regardless of which DCR client_id requested it,
+      # so no static list per client is needed — that's the point nacx makes in ai-gateway#2048.
+      audiences:
+        - "https://mcp-gateway.example.com/mcp"
+      protectedResourceMetadata:
+        resource: "https://mcp-gateway.example.com/mcp"
+        scopesSupported:
+          - openid
+          - email
+          - profile
+      oauthProxy:
+        # The Okta OIDC native/public application's client_id (PKCE required,
+        # token_endpoint_auth_method=none, redirect_uris pre-registered with Okta).
+        clientId: "0oaxxxxxxxxxxxxxxxxx"
+        # Externally reachable origin of this gateway. Also what the advertised
+        # authorization_servers entry in protected-resource-metadata resolves to.
+        baseUrl: "https://mcp-gateway.example.com"
+  backendRefs:
+    - name: grafana-mcp
+      kind: Backend
+      group: gateway.envoyproxy.io
+      path: /mcp
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: Backend
+metadata:
+  name: grafana-mcp
+  namespace: default
+spec:
+  endpoints:
+    - fqdn:
+        hostname: grafana-mcp.internal.example.com
+        port: 443
+---
+apiVersion: gateway.networking.k8s.io/v1alpha3
+kind: BackendTLSPolicy
+metadata:
+  name: grafana-mcp-tls
+  namespace: default
+spec:
+  targetRefs:
+    - group: "gateway.envoyproxy.io"
+      kind: Backend
+      name: grafana-mcp
+  validation:
+    wellKnownCACertificates: "System"
+    hostname: grafana-mcp.internal.example.com

@@ -280,6 +280,58 @@ type MCPRouteOAuth struct {
 	// +kubebuilder:validation:MaxItems=16
 	// +optional
 	ClaimToHeaders []egv1a1.ClaimToHeader `json:"claimToHeaders,omitempty"`
+
+	// OAuthProxy enables the gateway to act as an OAuth proxy for upstream authorization servers
+	// that don't support unauthenticated Dynamic Client Registration (RFC 7591). This covers
+	// common enterprise IdPs like Okta, Google, and Microsoft Entra ID whose DCR endpoints require
+	// admin credentials that MCP clients can't provide.
+	//
+	// When set, the gateway:
+	//   1. Advertises itself (OAuthProxy.BaseURL) as the authorization server in the RFC 9728
+	//      protected resource metadata, so clients discover the gateway rather than the upstream AS.
+	//   2. Serves OAuth 2.0 authorization server metadata (RFC 8414) whose registration_endpoint
+	//      points at the gateway's own /oauth/register handler, while authorization_endpoint,
+	//      token_endpoint, and jwks_uri continue to point at the upstream AS (fetched from Issuer).
+	//   3. Serves POST /oauth/register responses containing the pre-configured ClientID.
+	//
+	// This lets MCP clients that mandate DCR (Cursor, Claude Code, current Claude Desktop) complete
+	// the registration step against a single pre-registered upstream client, without the user
+	// needing to paste credentials or the admin needing to enable open DCR on the upstream AS.
+	//
+	// +kubebuilder:validation:Optional
+	// +optional
+	OAuthProxy *MCPOAuthProxy `json:"oauthProxy,omitempty"`
+}
+
+// MCPOAuthProxy configures the gateway to fake RFC 7591 Dynamic Client Registration for upstream
+// authorization servers that require authenticated DCR (Okta, Google, Microsoft Entra ID, etc.).
+//
+// See MCPRouteOAuth.OAuthProxy for the full semantics of this mode.
+type MCPOAuthProxy struct {
+	// ClientID is the OAuth client ID that was pre-registered with the upstream authorization server
+	// (e.g. the client_id of your Okta OIDC application). The gateway returns this value in response
+	// to any RFC 7591 POST /oauth/register call, regardless of what the requesting client asks for.
+	//
+	// All MCP clients that register against this gateway will effectively share this one upstream
+	// OAuth client identity; PKCE and the upstream AS's pre-registered redirect URI allowlist bound
+	// the blast radius. Use a client configured as a public client (token_endpoint_auth_method=none)
+	// with PKCE required.
+	//
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=256
+	ClientID string `json:"clientId"`
+
+	// BaseURL is the externally reachable origin of this gateway (scheme + host + optional port,
+	// no path or trailing slash). Used to build the URL advertised as the authorization_server in
+	// protected resource metadata, and as the host of the synthesized registration_endpoint.
+	//
+	// Example: "https://mcp-gateway.internal.example.com".
+	//
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:Format=uri
+	// +kubebuilder:validation:MaxLength=2048
+	BaseURL string `json:"baseUrl"`
 }
 
 // MCPRouteAuthorization defines the authorization configuration for a MCPRoute.

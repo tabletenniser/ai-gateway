@@ -332,6 +332,38 @@ func (c *MCPRouteController) newMainHTTPRoute(dst *gwapiv1.HTTPRoute, mcpRoute *
 			},
 		}
 		rules = append(rules, authServerSuffixRule, authServerSuffixRuleOIDC)
+
+		// When OAuthProxy is configured, route POSTs at /oauth/register{servingPath} to the
+		// synthesized DCR-proxy filter. Must match the URL we advertise in
+		// buildRegistrationEndpointURL so clients discovering the registration_endpoint from
+		// our auth-server metadata actually hit the filter.
+		if mcpRoute.Spec.SecurityPolicy.OAuth.OAuthProxy != nil {
+			registrationFilterName := oauthRegistrationFilterName(mcpRoute.Name)
+			registrationPath := fmt.Sprintf("%s%s", oauthRegistrationPath, strings.TrimSuffix(servingPath, "/"))
+			registrationRule := gwapiv1.HTTPRouteRule{
+				Name: ptr.To(gwapiv1.SectionName("oauth-registration")),
+				Matches: []gwapiv1.HTTPRouteMatch{
+					{
+						Path: &gwapiv1.HTTPPathMatch{
+							Type:  ptr.To(gwapiv1.PathMatchExact),
+							Value: ptr.To(registrationPath),
+						},
+						Method: ptr.To(gwapiv1.HTTPMethodPost),
+					},
+				},
+				Filters: []gwapiv1.HTTPRouteFilter{
+					{
+						Type: gwapiv1.HTTPRouteFilterExtensionRef,
+						ExtensionRef: &gwapiv1.LocalObjectReference{
+							Group: gwapiv1.Group("gateway.envoyproxy.io"),
+							Kind:  gwapiv1.Kind("HTTPRouteFilter"),
+							Name:  gwapiv1.ObjectName(registrationFilterName),
+						},
+					},
+				},
+			}
+			rules = append(rules, registrationRule)
+		}
 	}
 	dst.Spec.Rules = rules
 

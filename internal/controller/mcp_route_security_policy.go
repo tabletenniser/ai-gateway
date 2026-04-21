@@ -35,8 +35,15 @@ const (
 	oauthWellKnownAuthorizationServerMetadataPath = "/.well-known/oauth-authorization-server"
 	oidcWellKnownMetadataPath                     = "/.well-known/openid-configuration"
 
+	// oauthRegistrationPath is the path the gateway serves when acting as a DCR proxy
+	// for upstream authorization servers that require authenticated registration (Okta,
+	// Google, Microsoft Entra ID). The full advertised URL is
+	// <MCPRouteOAuth.OAuthProxy.BaseURL>/oauth/register<mcpRoute.Spec.Path>.
+	oauthRegistrationPath = "/oauth/register"
+
 	oauthProtectedResourceMetadataSuffix = "-oauth-protected-resource-metadata"
 	oauthAuthServerMetadataSuffix        = "-oauth-authorization-server-metadata"
+	oauthRegistrationSuffix              = "-oauth-registration"
 
 	httpClientTimeout   = 5 * time.Second
 	maxRetryElapsedTime = 10 * time.Second
@@ -436,7 +443,8 @@ func (c *MCPRouteController) ensureOAuthAuthServerMetadataHRF(ctx context.Contex
 	}
 
 	// Build OAuth authorization server metadata JSON response.
-	metadataJSON := c.buildOAuthAuthServerMetadataJSON(mcpRoute.Spec.SecurityPolicy.OAuth)
+	servingPath := ptr.Deref(mcpRoute.Spec.Path, defaultMCPPath)
+	metadataJSON := c.buildOAuthAuthServerMetadataJSON(mcpRoute.Spec.SecurityPolicy.OAuth, servingPath)
 
 	// Configure direct response with OAuth authorization server metadata.
 	httpRouteFilter.Spec = egv1a1.HTTPRouteFilterSpec{
@@ -467,14 +475,86 @@ func (c *MCPRouteController) ensureOAuthAuthServerMetadataHRF(ctx context.Contex
 	return nil
 }
 
+// ensureOAuthRegistrationHRF creates or updates the HTTPRouteFilter that answers RFC 7591
+// Dynamic Client Registration POSTs with a pre-configured client_id. This is only provisioned
+// when MCPRouteOAuth.OAuthProxy is set; otherwise it no-ops so upstream AS DCR endpoints
+// (when open) continue to work unmodified.
+func (c *MCPRouteController) ensureOAuthRegistrationHRF(ctx context.Context, mcpRoute *aigv1a1.MCPRoute) error {
+	if mcpRoute.Spec.SecurityPolicy == nil ||
+		mcpRoute.Spec.SecurityPolicy.OAuth == nil ||
+		mcpRoute.Spec.SecurityPolicy.OAuth.OAuthProxy == nil {
+		return nil
+	}
+
+	var httpRouteFilter egv1a1.HTTPRouteFilter
+	registrationFilterName := oauthRegistrationFilterName(mcpRoute.Name)
+	err := c.client.Get(ctx, client.ObjectKey{Name: registrationFilterName, Namespace: mcpRoute.Namespace}, &httpRouteFilter)
+	existingFilter := err == nil
+
+	if apierrors.IsNotFound(err) {
+		httpRouteFilter = egv1a1.HTTPRouteFilter{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      registrationFilterName,
+				Namespace: mcpRoute.Namespace,
+			},
+		}
+		if err = ctrlutil.SetControllerReference(mcpRoute, &httpRouteFilter, c.client.Scheme()); err != nil {
+			return fmt.Errorf("failed to set controller reference for OAuth registration HTTPRouteFilter: %w", err)
+		}
+	} else if err != nil {
+		return fmt.Errorf("failed to get OAuth registration HTTPRouteFilter: %w", err)
+	}
+
+	registrationJSON := buildOAuthRegistrationResponseJSON(mcpRoute.Spec.SecurityPolicy.OAuth.OAuthProxy)
+
+	// RFC 7591 §3.2.1 says a successful registration response is 201 Created. Envoy's direct
+	// response filter will return exactly what we set here for every matching request.
+	httpRouteFilter.Spec = egv1a1.HTTPRouteFilterSpec{
+		DirectResponse: &egv1a1.HTTPDirectResponseFilter{
+			ContentType: ptr.To("application/json"),
+			StatusCode:  ptr.To(http.StatusCreated),
+			Body: &egv1a1.CustomResponseBody{
+				Type:   ptr.To(egv1a1.ResponseValueTypeInline),
+				Inline: ptr.To(registrationJSON),
+			},
+			Header: &gwapiv1.HTTPHeaderFilter{},
+		},
+	}
+	ensureCORSHeaders(httpRouteFilter.Spec.DirectResponse.Header)
+
+	if existingFilter {
+		c.logger.Info("Updating OAuth registration HTTPRouteFilter", "namespace", httpRouteFilter.Namespace, "name", httpRouteFilter.Name)
+		if err = c.client.Update(ctx, &httpRouteFilter); err != nil {
+			return fmt.Errorf("failed to update OAuth registration HTTPRouteFilter: %w", err)
+		}
+	} else {
+		c.logger.Info("Creating OAuth registration HTTPRouteFilter", "namespace", httpRouteFilter.Namespace, "name", httpRouteFilter.Name)
+		if err = c.client.Create(ctx, &httpRouteFilter); err != nil {
+			return fmt.Errorf("failed to create OAuth registration HTTPRouteFilter: %w", err)
+		}
+	}
+
+	return nil
+}
+
 // buildOAuthProtectedResourceMetadataJSON constructs the OAuth protected resource metadata JSON response.
 // References:
 // * https://modelcontextprotocol.io/specification/2025-06-18/basic/authorization#authorization-server-location
 // * https://datatracker.ietf.org/doc/html/rfc9728#name-protected-resource-metadata
+//
+// When OAuthProxy is configured, the advertised authorization_server is the gateway itself
+// (OAuthProxy.BaseURL) rather than the upstream issuer. This funnels clients through the
+// gateway's synthesized /.well-known/oauth-authorization-server (which rewrites
+// registration_endpoint to the shim) instead of hitting the upstream AS's DCR endpoint
+// directly — required for AS like Okta/Google/Entra that gate DCR behind admin auth.
 func buildOAuthProtectedResourceMetadataJSON(auth *aigv1a1.MCPRouteOAuth) string {
+	authorizationServer := auth.Issuer
+	if auth.OAuthProxy != nil {
+		authorizationServer = strings.TrimSuffix(auth.OAuthProxy.BaseURL, "/")
+	}
 	response := map[string]interface{}{
 		"resource":                 auth.ProtectedResourceMetadata.Resource,
-		"authorization_servers":    []string{auth.Issuer},
+		"authorization_servers":    []string{authorizationServer},
 		"bearer_methods_supported": []string{"header"},
 	}
 	if auth.ProtectedResourceMetadata.ResourceName != nil && *auth.ProtectedResourceMetadata.ResourceName != "" {
@@ -507,7 +587,13 @@ func buildOAuthProtectedResourceMetadataJSON(auth *aigv1a1.MCPRouteOAuth) string
 // References:
 // * https://modelcontextprotocol.io/specification/2025-03-26/basic/authorization#authorization-server-location
 // * https://datatracker.ietf.org/doc/html/rfc8414#section-3.2
-func (c *MCPRouteController) buildOAuthAuthServerMetadataJSON(oauth *aigv1a1.MCPRouteOAuth) string {
+//
+// When OAuthProxy is configured, the fetched upstream metadata's registration_endpoint is
+// rewritten to point at this gateway's synthesized /oauth/register handler. All other fields
+// (issuer, authorization_endpoint, token_endpoint, jwks_uri) are passed through unchanged,
+// so PKCE / token exchange / signature verification still happen directly against the upstream
+// AS — only the DCR call is intercepted.
+func (c *MCPRouteController) buildOAuthAuthServerMetadataJSON(oauth *aigv1a1.MCPRouteOAuth, servingPath string) string {
 	// For 2025-03-26 compatibility, we return the authorization server metadata.
 
 	// The authorization server's issuer identifier, which is a URL that uses the "https" scheme and has no query or
@@ -520,6 +606,9 @@ func (c *MCPRouteController) buildOAuthAuthServerMetadataJSON(oauth *aigv1a1.MCP
 	if authServer != "" {
 		fetchedMetadata, err := fetchOAuthAuthServerMetadata(authServer, maxRetryElapsedTime)
 		if err == nil && fetchedMetadata != nil {
+			if oauth.OAuthProxy != nil {
+				fetchedMetadata.RegistrationEndpoint = buildRegistrationEndpointURL(oauth.OAuthProxy, servingPath)
+			}
 			// Convert to JSON string and return.
 			jsonBytes, _ := json.Marshal(fetchedMetadata)
 			return string(jsonBytes)
@@ -547,8 +636,44 @@ func (c *MCPRouteController) buildOAuthAuthServerMetadataJSON(oauth *aigv1a1.MCP
 		"token_endpoint_auth_methods_supported": []string{"client_secret_basic", "client_secret_post"},
 		"code_challenge_methods_supported":      []string{"S256"},
 	}
+	if oauth.OAuthProxy != nil {
+		response["registration_endpoint"] = buildRegistrationEndpointURL(oauth.OAuthProxy, servingPath)
+	}
 
 	// Convert to JSON string.
+	jsonBytes, _ := json.Marshal(response)
+	return string(jsonBytes)
+}
+
+// buildRegistrationEndpointURL returns the URL the gateway advertises as the
+// registration_endpoint in the synthesized OAuth 2.0 Authorization Server Metadata
+// when MCPRouteOAuth.OAuthProxy is configured. The path mirrors the suffix pattern used
+// for the other well-known endpoints so multiple MCPRoutes on the same listener can
+// eventually disambiguate.
+func buildRegistrationEndpointURL(proxy *aigv1a1.MCPOAuthProxy, servingPath string) string {
+	base := strings.TrimSuffix(proxy.BaseURL, "/")
+	suffix := strings.TrimSuffix(servingPath, "/")
+	return fmt.Sprintf("%s%s%s", base, oauthRegistrationPath, suffix)
+}
+
+// buildOAuthRegistrationResponseJSON constructs the body returned from POST /oauth/register
+// when the gateway is acting as a DCR proxy.
+//
+// The body is a minimal RFC 7591 Client Information Response stamped with the pre-configured
+// upstream ClientID. We intentionally do NOT echo the requested `redirect_uris`: redirect URI
+// enforcement is delegated to the upstream AS against its own pre-registered allowlist (the
+// single client our ClientID points at). Clients still pass their redirect_uri at the
+// authorize/token steps, and the upstream AS rejects any URI not on its allowlist.
+//
+// Reference: https://datatracker.ietf.org/doc/html/rfc7591#section-3.2.1
+func buildOAuthRegistrationResponseJSON(proxy *aigv1a1.MCPOAuthProxy) string {
+	response := map[string]interface{}{
+		"client_id":                  proxy.ClientID,
+		"token_endpoint_auth_method": "none",
+		"grant_types":                []string{"authorization_code", "refresh_token"},
+		"response_types":             []string{"code"},
+		"client_id_issued_at":        0,
+	}
 	jsonBytes, _ := json.Marshal(response)
 	return string(jsonBytes)
 }
@@ -584,6 +709,12 @@ func (c *MCPRouteController) ensureOAuthResources(ctx context.Context, mcpRoute 
 	// Create HTTPRouteFilter for OAuth authorization server metadata endpoint.
 	if hrfErr := c.ensureOAuthAuthServerMetadataHRF(ctx, mcpRoute); hrfErr != nil {
 		return fmt.Errorf("failed to ensure AuthServer HTTPRouteFilter: %w", hrfErr)
+	}
+
+	// Create HTTPRouteFilter for the OAuth DCR-proxy registration endpoint.
+	// No-ops when MCPRouteOAuth.OAuthProxy is nil.
+	if hrfErr := c.ensureOAuthRegistrationHRF(ctx, mcpRoute); hrfErr != nil {
+		return fmt.Errorf("failed to ensure OAuth registration HTTPRouteFilter: %w", hrfErr)
 	}
 	return nil
 }
@@ -626,6 +757,19 @@ func (c *MCPRouteController) cleanupOAuthResources(ctx context.Context, mcpRoute
 		}
 	} else if !apierrors.IsNotFound(err) {
 		return fmt.Errorf("failed to get AuthServer HTTPRouteFilter for deletion: %w", err)
+	}
+
+	// Delete OAuth DCR-proxy registration HTTPRouteFilter.
+	registrationFilterName := oauthRegistrationFilterName(mcpRoute.Name)
+	var registrationFilter egv1a1.HTTPRouteFilter
+	err = c.client.Get(ctx, client.ObjectKey{Name: registrationFilterName, Namespace: mcpRoute.Namespace}, &registrationFilter)
+	if err == nil {
+		c.logger.Info("Deleting OAuth registration HTTPRouteFilter", "namespace", registrationFilter.Namespace, "name", registrationFilter.Name)
+		if err = c.client.Delete(ctx, &registrationFilter); err != nil {
+			return fmt.Errorf("failed to delete OAuth registration HTTPRouteFilter: %w", err)
+		}
+	} else if !apierrors.IsNotFound(err) {
+		return fmt.Errorf("failed to get OAuth registration HTTPRouteFilter for deletion: %w", err)
 	}
 
 	return nil
@@ -781,6 +925,10 @@ func oauthProtectedResourceMetadataName(mcpRouteName string) string {
 
 func oauthAuthServerMetadataFilterName(mcpRouteName string) string {
 	return fmt.Sprintf("%s%s%s", internalapi.MCPGeneratedResourceCommonPrefix, mcpRouteName, oauthAuthServerMetadataSuffix)
+}
+
+func oauthRegistrationFilterName(mcpRouteName string) string {
+	return fmt.Sprintf("%s%s%s", internalapi.MCPGeneratedResourceCommonPrefix, mcpRouteName, oauthRegistrationSuffix)
 }
 
 // discoverJWKSURI attempts to discover the JWKS URI from the OAuth authorization server metadata.
